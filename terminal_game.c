@@ -51,6 +51,18 @@
   #define WOULD_BLOCK(e) ((e)==EAGAIN || (e)==EWOULDBLOCK)
 #endif
 
+/* Accepted player sockets use blocking sends so a temporarily full send
+   buffer is not mistaken for a disconnected player. */
+static void set_blocking(socket_t s) {
+#ifdef _WIN32
+    u_long mode = 0;
+    ioctlsocket(s, FIONBIO, &mode);
+#else
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags >= 0) fcntl(s, F_SETFL, flags & ~O_NONBLOCK);
+#endif
+}
+
 #define N 25
 #define R 12
 #define MAX_CLIENTS 4
@@ -281,7 +293,7 @@ static void server_run(int port) {
 #ifndef _WIN32
         FD_SET(STDIN_FILENO,&rd);
 #endif
-        struct timeval tv={0,35000};
+        struct timeval tv={0,100000};
 #ifdef _WIN32
         select(0,&rd,NULL,NULL,&tv);
         while(_kbhit()) {
@@ -307,6 +319,7 @@ static void server_run(int port) {
                 int slot=-1; for(int i=1;i<totalPlayers;i++)if(peers[i]==INVALID_SOCKET){slot=i;break;}
                 if(slot<0) { const char *full="E|Server is full.\n"; send_all(s,full,strlen(full)); CLOSESOCK(s); }
                 else {
+                    set_blocking(s);
                     peers[slot]=s; peerSlot[slot]=slot; p[slot].on=1;
                     char welcome[32]; snprintf(welcome,sizeof welcome,"I|%d|%d\n",slot,totalPlayers); send_all(s,welcome,strlen(welcome));
                     joined++;
@@ -347,7 +360,12 @@ server_done:
 #ifndef _WIN32
 static struct termios old_term;
 static int term_active=0;
-static void terminal_restore(void) { if(term_active) tcsetattr(STDIN_FILENO,TCSANOW,&old_term); term_active=0; }
+static void terminal_restore(void) {
+    printf("\033[?25h");
+    fflush(stdout);
+    if(term_active) tcsetattr(STDIN_FILENO,TCSANOW,&old_term);
+    term_active=0;
+}
 static int terminal_raw(void) {
     struct termios t;
     if(!isatty(STDIN_FILENO)||tcgetattr(STDIN_FILENO,&old_term)<0)return 0;
@@ -362,7 +380,11 @@ static int terminal_raw(void) {
     if(!GetConsoleMode(h,&mode))return 0;
     old_mode=mode; SetConsoleMode(h,mode & ~(ENABLE_LINE_INPUT|ENABLE_ECHO_INPUT)); return 1;
 }
-static void terminal_restore(void) { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE),old_mode); }
+static void terminal_restore(void) {
+    printf("\033[?25h");
+    fflush(stdout);
+    SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE),old_mode);
+}
 #endif
 
 static int parse_state(char *line,int *round,int *secs,int *joinedOut,int *over,int *game,char *msg,char *map,char players[4][128],char *drops) {
@@ -382,11 +404,20 @@ static int parse_state(char *line,int *round,int *secs,int *joinedOut,int *over,
 }
 
 static void draw_screen(int id,int round,int secs,int joinedNow,int over,int game,const char *msg,const char *map,char players[4][128],const char *drops) {
+    static int screen_started=0;
     int on[4]={0},rr[4]={0},cc[4]={0},box[4]={0},carry[4]={-1,-1,-1,-1},score[4]={0},stun[4]={0};
     for(int i=0;i<4;i++) sscanf(players[i],"%d,%d,%d,%d,%d,%d,%d",&on[i],&rr[i],&cc[i],&box[i],&carry[i],&score[i],&stun[i]);
-    printf("\033[H\033[2J");
-    printf("TERMINAL CAPTURE GAME   Round %d     Time %02d:%02d     Players %d/%d%s\n",round,secs/60,secs%60,joinedNow,totalPlayers,game?"     [FINISHED]":"");
-    printf("--------------------------------------------------------------------------------\n");
+
+    /* Clear once, then return the cursor home and overwrite fixed rows. */
+    if(!screen_started) {
+        /* Hide the blinking console cursor; clear only on the first frame. */
+        printf("\033[?25l\033[2J");
+        screen_started=1;
+    }
+    printf("\033[H");
+    printf("TERMINAL CAPTURE GAME   Round %d     Time %02d:%02d     Players %d/%d%s\033[K\n",
+           round,secs/60,secs%60,joinedNow,totalPlayers,game?"     [FINISHED]":"");
+    printf("--------------------------------------------------------------------------------\033[K\n");
     for(int r=0;r<N;r++) {
         for(int c=0;c<N;c++) {
             char ch=map[r*N+c];
@@ -398,13 +429,16 @@ static void draw_screen(int id,int round,int secs,int joinedNow,int over,int gam
             else if(ch=='_') ch=' ';
             putchar(ch); putchar(' ');
         }
-        putchar('\n');
+        printf("\033[K\n");
     }
-    printf("--------------------------------------------------------------------------------\n");
-    for(int i=0;i<4;i++) if(on[i]) printf("%c: score %d/8 | base letters %d | carrying %c%s\n",'A'+i,score[i],box[i],carry[i]<0?'-':'A'+carry[i],stun[i]?" | STUNNED":"");
-    printf("\nYou are Player %c.  W/A/S/D move | Q snatch | R attack | ESC quit\n",'A'+id);
-    if(over) printf("\n*** %s ***\n",msg);
-    else printf("\n%s\n",msg);
+    printf("--------------------------------------------------------------------------------\033[K\n");
+    for(int i=0;i<4;i++) if(on[i])
+        printf("%c: score %d/8 | base letters %d | carrying %c%s\033[K\n",
+               'A'+i,score[i],box[i],carry[i]<0?'-':'A'+carry[i],stun[i]?" | STUNNED":"");
+    printf("\033[K\n");
+    printf("You are Player %c.  W/A/S/D move | Q snatch | R attack | ESC quit\033[K\n",'A'+id);
+    if(over) printf("\033[K\n*** %s ***\033[K\n",msg);
+    else printf("\033[K\n%s\033[K\n",msg);
     fflush(stdout);
 }
 
@@ -469,9 +503,9 @@ static void client_run(const char *host,int port) {
             if(used>=(int)sizeof(input)-2)used=0;
         }
 #ifdef _WIN32
-        Sleep(35);
+        Sleep(100);
 #else
-        struct timespec ts={0,35000000}; nanosleep(&ts,NULL);
+        struct timespec ts={0,100000000}; nanosleep(&ts,NULL);
 #endif
         if(game) { /* leave final board displayed */ }
     }
